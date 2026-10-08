@@ -1038,25 +1038,29 @@ namespace UsageTray
             if (taskbarBounds.Bottom - taskbarBounds.Top < Height + 2) return;
             try
             {
-                using (var topLine = new Bitmap(Width, 1))
-                using (var bottomLine = new Bitmap(Width, 1))
+                var taskbarWidth = taskbarBounds.Right - taskbarBounds.Left;
+                if (taskbarWidth <= 0) return;
+                using (var topLine = new Bitmap(taskbarWidth, 1))
+                using (var bottomLine = new Bitmap(taskbarWidth, 1))
                 using (var topGraphics = Graphics.FromImage(topLine))
                 using (var bottomGraphics = Graphics.FromImage(bottomLine))
                 {
-                    topGraphics.CopyFromScreen(Left, taskbarBounds.Top + 1, 0, 0, new Size(Width, 1));
-                    bottomGraphics.CopyFromScreen(Left, taskbarBounds.Bottom - 1, 0, 0, new Size(Width, 1));
+                    // Taskbar border pixels can show the window behind a translucent taskbar.
+                    topGraphics.CopyFromScreen(taskbarBounds.Left, taskbarBounds.Top + 8, 0, 0, new Size(taskbarWidth, 1));
+                    bottomGraphics.CopyFromScreen(taskbarBounds.Left, taskbarBounds.Bottom - 9, 0, 0, new Size(taskbarWidth, 1));
+                    var top = DominantTaskbarColor(topLine, taskbarBounds.Left, Left, Right);
+                    var bottom = DominantTaskbarColor(bottomLine, taskbarBounds.Left, Left, Right);
+                    if (!top.HasValue || !bottom.HasValue) return;
                     var background = new Bitmap(Width, Height);
                     for (int x = 0; x < Width; x++)
                     {
-                        var top = topLine.GetPixel(x, 0);
-                        var bottom = bottomLine.GetPixel(x, 0);
                         for (int y = 0; y < Height; y++)
                         {
                             var fraction = (double)(y + 1) / (Height + 1);
                             background.SetPixel(x, y, Color.FromArgb(
-                                (int)Math.Round(top.R + (bottom.R - top.R) * fraction),
-                                (int)Math.Round(top.G + (bottom.G - top.G) * fraction),
-                                (int)Math.Round(top.B + (bottom.B - top.B) * fraction)));
+                                (int)Math.Round(top.Value.R + (bottom.Value.R - top.Value.R) * fraction),
+                                (int)Math.Round(top.Value.G + (bottom.Value.G - top.Value.G) * fraction),
+                                (int)Math.Round(top.Value.B + (bottom.Value.B - top.Value.B) * fraction)));
                         }
                     }
                     var middle = background.GetPixel(Width / 2, Height / 2);
@@ -1068,6 +1072,40 @@ namespace UsageTray
                 }
             }
             catch { }
+        }
+
+        internal static Color? DominantTaskbarColor(Bitmap row, int screenLeft, int overlayLeft, int overlayRight)
+        {
+            var buckets = new Dictionary<int, int>();
+            for (int x = 8; x < row.Width - 8; x += 4)
+            {
+                var screenX = screenLeft + x;
+                if (screenX >= overlayLeft - 8 && screenX < overlayRight + 8) continue;
+                var pixel = row.GetPixel(x, 0);
+                var bucket = (pixel.R >> 4) << 8 | (pixel.G >> 4) << 4 | (pixel.B >> 4);
+                int count;
+                buckets.TryGetValue(bucket, out count);
+                buckets[bucket] = count + 1;
+            }
+            if (buckets.Count == 0) return null;
+            var dominant = buckets.OrderByDescending(pair => pair.Value).First().Key;
+            var red = 0L;
+            var green = 0L;
+            var blue = 0L;
+            var samples = 0;
+            for (int x = 8; x < row.Width - 8; x += 4)
+            {
+                var screenX = screenLeft + x;
+                if (screenX >= overlayLeft - 8 && screenX < overlayRight + 8) continue;
+                var pixel = row.GetPixel(x, 0);
+                var bucket = (pixel.R >> 4) << 8 | (pixel.G >> 4) << 4 | (pixel.B >> 4);
+                if (bucket != dominant) continue;
+                red += pixel.R;
+                green += pixel.G;
+                blue += pixel.B;
+                samples++;
+            }
+            return Color.FromArgb((int)(red / samples), (int)(green / samples), (int)(blue / samples));
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1300,7 +1338,16 @@ namespace UsageTray
                 var claudeWeeklyFable = Providers.ParseClaude(Json.Parse("{\"seven_day\":{\"utilization\":42},\"limits\":[{\"kind\":\"weekly_scoped\",\"percent\":5,\"scope\":{\"model\":{\"display_name\":\"Fable\"}}}]}"), false);
                 var scoped = Providers.ParseClaude(Json.Parse("{\"limits\":[{\"kind\":\"weekly_scoped\",\"percent\":91,\"scope\":{\"model\":{\"display_name\":\"Opus\"}}}]}"), false);
                 var status = Providers.ParseClaude(Json.Parse("{\"rate_limits\":{\"five_hour\":{\"used_percentage\":40}}}"), true);
+                Color? sampledTaskbar;
+                using (var row = new Bitmap(240, 1))
+                {
+                    for (int x = 0; x < row.Width; x++)
+                        row.SetPixel(x, 0, x >= 60 && x < 180 ? Color.Blue :
+                            (x >= 25 && x < 37 || x >= 205 && x < 217 ? Color.Red : Color.FromArgb(220, 235, 210)));
+                    sampledTaskbar = SummaryStrip.DominantTaskbarColor(row, 0, 60, 180);
+                }
                 bool ok = codex.Quotas.Count == 2 && codex.Headline == 30 && claude.Quotas.Count == 2 && claude.Headline == 58 && claudeFiveHourLow.Headline == 58 && scoped.Headline == 9 && status.Headline == 60 &&
+                    sampledTaskbar.HasValue && sampledTaskbar.Value.ToArgb() == Color.FromArgb(220, 235, 210).ToArgb() &&
                     SummaryStrip.FormatTaskbarQuotas(codex, false) == "5h 75% / 주간 30%" &&
                     SummaryStrip.FormatTaskbarQuotas(claude, true) == "5h 88% / 주간 58%" &&
                     SummaryStrip.FormatTaskbarQuotas(claudeWeeklyFable, true) == "주간 58% / Fable 95%";
