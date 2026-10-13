@@ -932,10 +932,12 @@ namespace UsageTray
             if (fable != null) parts.Add(FormatQuota(fable, "Fable"));
             if (parts.Count == 0 && usage.Headline.HasValue) parts.Add(Math.Round(usage.Headline.Value) + "%");
             if (parts.Count == 0) return "--";
-            var next = shown.Where(q => q.Reset.HasValue && q.Reset.Value > now).OrderBy(q => q.Reset.Value).FirstOrDefault();
+            // The Claude line shows the weekly reset, even when its five-hour window resets sooner.
+            var next = includeFable ? weekly : shown.Where(q => q.Reset.HasValue && q.Reset.Value > now).OrderBy(q => q.Reset.Value).FirstOrDefault();
             var countdown = next != null ? FormatResetCountdown(next.Reset, now) : null;
-            if (countdown != null) return String.Join(" / ", parts) + " · 초기화 " + countdown.Replace(" ", "").Replace("후", "");
-            return String.Join(" / ", parts) + (shown.Any(q => q.Reset.HasValue) ? " · 곧 초기화" : "");
+            if (countdown == "곧 초기화") return String.Join(" / ", parts) + " · 곧 주간 초기화";
+            if (countdown != null) return String.Join(" / ", parts) + (includeFable ? " · 주간 초기화 " : " · 초기화 ") + countdown.Replace(" ", "").Replace("후", "");
+            return String.Join(" / ", parts) + (!includeFable && shown.Any(q => q.Reset.HasValue) ? " · 곧 초기화" : "");
         }
 
         private static string FormatQuota(Quota quota, string label)
@@ -1458,10 +1460,14 @@ namespace UsageTray
                 multipleResets.Quotas.Add(new Quota { Name = "5시간", Remaining = 73, Reset = now.AddHours(2).AddMinutes(14) });
                 multipleResets.Quotas.Add(new Quota { Name = "주간", Remaining = 61, Reset = now.AddDays(3) });
                 multipleResets.Quotas.Add(new Quota { Name = "Fable 주간", Remaining = 92, Reset = now.AddDays(3) });
+                var claudeFiveHourOnly = new Usage { Name = "Claude Code" };
+                claudeFiveHourOnly.Quotas.Add(new Quota { Name = "5시간", Remaining = 73, Reset = now.AddHours(2) });
+                claudeFiveHourOnly.Quotas.Add(new Quota { Name = "주간", Remaining = 61 });
                 bool ok = codex.Quotas.Count == 2 && codex.Headline == 30 && claude.Quotas.Count == 2 && claude.Headline == 58 && claudeFiveHourLow.Headline == 58 && scoped.Headline == 9 && status.Headline == 60 &&
                     sampledTaskbar.HasValue && sampledTaskbar.Value.ToArgb() == Color.FromArgb(220, 235, 210).ToArgb() &&
                     SummaryStrip.FormatTaskbarQuotas(withReset, false, now) == "주간 99% · 초기화 2일3시간" &&
-                    SummaryStrip.FormatTaskbarQuotas(multipleResets, true, now) == "5h 73% / 주간 61% / Fable 92% · 초기화 2시간14분" &&
+                    SummaryStrip.FormatTaskbarQuotas(multipleResets, true, now) == "5h 73% / 주간 61% / Fable 92% · 주간 초기화 3일" &&
+                    SummaryStrip.FormatTaskbarQuotas(claudeFiveHourOnly, true, now) == "5h 73% / 주간 61%" &&
                     SummaryStrip.FormatResetCountdown(now.AddMinutes(45), now) == "45분 후" &&
                     SummaryStrip.FormatResetCountdown(now.AddHours(2).AddMinutes(14), now) == "2시간 14분 후" &&
                     SummaryStrip.FormatTaskbarQuotas(codex, false) == "5h 75% / 주간 30%" &&
