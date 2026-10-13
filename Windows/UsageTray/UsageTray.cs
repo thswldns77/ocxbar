@@ -815,6 +815,9 @@ namespace UsageTray
         [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string className, string windowName);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr handle, out NativeRect bounds);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr handle, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr handle);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr handle, IntPtr dc);
+        [DllImport("gdi32.dll")] private static extern int GetDeviceCaps(IntPtr dc, int index);
         private readonly Action openDashboard;
         private readonly System.Windows.Forms.Timer positionTimer;
         private readonly ToolTip tooltip = new ToolTip();
@@ -824,6 +827,9 @@ namespace UsageTray
         private bool lightTaskbar = true;
         private string codexLine = "Codex --";
         private string claudeLine = "Claude --";
+        private Usage codexUsage;
+        private Usage claudeUsage;
+        private long displayedMinute = -1;
         private double? codexRemaining;
         private double? claudeRemaining;
         private bool insideTaskbar;
@@ -863,7 +869,7 @@ namespace UsageTray
             MouseUp += OnStripMouseUp;
             MouseCaptureChanged += (s, e) => { if (!Capture) mouseDown = false; };
             positionTimer = new System.Windows.Forms.Timer { Interval = 2000 };
-            positionTimer.Tick += (s, e) => { if (Visible) PlaceNearTaskbar(); };
+            positionTimer.Tick += (s, e) => { RefreshResetCountdown(); if (Visible) PlaceNearTaskbar(); };
             positionTimer.Start();
         }
 
@@ -891,27 +897,62 @@ namespace UsageTray
 
         public void UpdateUsage(Usage codex, Usage claude)
         {
+            codexUsage = codex;
+            claudeUsage = claude;
             codexRemaining = codex.Headline;
             claudeRemaining = claude.Headline;
-            codexLine = "Codex " + FormatTaskbarQuotas(codex, false);
-            claudeLine = "Claude " + FormatTaskbarQuotas(claude, true);
+            displayedMinute = -1;
+            RefreshResetCountdown();
+            if (Visible) PlaceNearTaskbar();
+        }
+
+        private void RefreshResetCountdown()
+        {
+            var now = DateTimeOffset.Now;
+            var minute = now.ToUnixTimeSeconds() / 60;
+            if (displayedMinute == minute || codexUsage == null || claudeUsage == null) return;
+            displayedMinute = minute;
+            codexLine = "Codex " + FormatTaskbarQuotas(codexUsage, false, now);
+            claudeLine = "Claude " + FormatTaskbarQuotas(claudeUsage, true, now);
             ResizeForContent();
             UpdateTooltip();
-            if (Visible) PlaceNearTaskbar();
             Invalidate();
         }
 
-        internal static string FormatTaskbarQuotas(Usage usage, bool includeFable)
+        internal static string FormatTaskbarQuotas(Usage usage, bool includeFable, DateTimeOffset? at = null)
         {
+            var now = at ?? DateTimeOffset.Now;
             var parts = new List<string>();
             var fiveHour = usage.Quotas.FirstOrDefault(q => q.Name == "5시간");
             var weekly = usage.Quotas.FirstOrDefault(q => q.Name == "주간");
             var fable = includeFable ? usage.Quotas.FirstOrDefault(q => q.Name.StartsWith("Fable", StringComparison.OrdinalIgnoreCase)) : null;
-            if (fiveHour != null) parts.Add("5h " + Math.Round(fiveHour.Remaining) + "%");
-            if (weekly != null) parts.Add("주간 " + Math.Round(weekly.Remaining) + "%");
-            if (fable != null) parts.Add("Fable " + Math.Round(fable.Remaining) + "%");
+            var shown = new[] { fiveHour, weekly, fable }.Where(q => q != null).ToArray();
+            if (fiveHour != null) parts.Add(FormatQuota(fiveHour, "5h"));
+            if (weekly != null) parts.Add(FormatQuota(weekly, "주간"));
+            if (fable != null) parts.Add(FormatQuota(fable, "Fable"));
             if (parts.Count == 0 && usage.Headline.HasValue) parts.Add(Math.Round(usage.Headline.Value) + "%");
-            return parts.Count == 0 ? "--" : String.Join(" / ", parts);
+            if (parts.Count == 0) return "--";
+            var next = shown.Where(q => q.Reset.HasValue && q.Reset.Value > now).OrderBy(q => q.Reset.Value).FirstOrDefault();
+            var countdown = next != null ? FormatResetCountdown(next.Reset, now) : null;
+            if (countdown != null) return String.Join(" / ", parts) + " · 초기화 " + countdown.Replace(" ", "").Replace("후", "");
+            return String.Join(" / ", parts) + (shown.Any(q => q.Reset.HasValue) ? " · 곧 초기화" : "");
+        }
+
+        private static string FormatQuota(Quota quota, string label)
+        {
+            return label + " " + Math.Round(quota.Remaining) + "%";
+        }
+
+        internal static string FormatResetCountdown(DateTimeOffset? reset, DateTimeOffset now)
+        {
+            if (!reset.HasValue) return null;
+            var remaining = reset.Value - now;
+            if (remaining.TotalSeconds <= 0) return "곧 초기화";
+            if (remaining.TotalDays >= 1)
+                return (int)remaining.TotalDays + "일" + (remaining.Hours > 0 ? " " + remaining.Hours + "시간" : "") + " 후";
+            if (remaining.TotalHours >= 1)
+                return (int)remaining.TotalHours + "시간" + (remaining.Minutes > 0 ? " " + remaining.Minutes + "분" : "") + " 후";
+            return Math.Max(1, (int)Math.Ceiling(remaining.TotalMinutes)) + "분 후";
         }
 
         private void ResizeForContent()
@@ -924,8 +965,22 @@ namespace UsageTray
 
         private void UpdateTooltip()
         {
+            var details = new List<string>();
+            AddResetDetails(details, codexUsage, "Codex");
+            AddResetDetails(details, claudeUsage, "Claude");
             tooltip.SetToolTip(this, codexLine + "\n" + claudeLine +
+                (details.Count > 0 ? "\n" + String.Join("\n", details) : "") +
                 (InsideTaskbar ? "\n좌우로 드래그하여 옮기거나 클릭해 자세히 봅니다." : "\n클릭하면 자세한 사용량을 봅니다."));
+        }
+
+        private static void AddResetDetails(List<string> lines, Usage usage, string label)
+        {
+            if (usage == null) return;
+            foreach (var quota in usage.Quotas.Where(q => q.Reset.HasValue))
+            {
+                var remaining = FormatResetCountdown(quota.Reset, DateTimeOffset.Now);
+                lines.Add(label + " " + quota.Name + ": " + remaining + " (" + quota.Reset.Value.ToLocalTime().ToString("M/d HH:mm") + ")");
+            }
         }
 
         private static int ReadTaskbarGap()
@@ -1038,29 +1093,39 @@ namespace UsageTray
             if (taskbarBounds.Bottom - taskbarBounds.Top < Height + 2) return;
             try
             {
-                var taskbarWidth = taskbarBounds.Right - taskbarBounds.Left;
+                double scaleX, scaleY;
+                GetScreenCaptureScale(out scaleX, out scaleY);
+                var taskbarLeft = (int)Math.Round(taskbarBounds.Left * scaleX);
+                var taskbarWidth = (int)Math.Round((taskbarBounds.Right - taskbarBounds.Left) * scaleX);
                 if (taskbarWidth <= 0) return;
                 using (var topLine = new Bitmap(taskbarWidth, 1))
                 using (var bottomLine = new Bitmap(taskbarWidth, 1))
                 using (var topGraphics = Graphics.FromImage(topLine))
                 using (var bottomGraphics = Graphics.FromImage(bottomLine))
                 {
-                    // Taskbar border pixels can show the window behind a translucent taskbar.
-                    topGraphics.CopyFromScreen(taskbarBounds.Left, taskbarBounds.Top + 8, 0, 0, new Size(taskbarWidth, 1));
-                    bottomGraphics.CopyFromScreen(taskbarBounds.Left, taskbarBounds.Bottom - 9, 0, 0, new Size(taskbarWidth, 1));
-                    var top = DominantTaskbarColor(topLine, taskbarBounds.Left, Left, Right);
-                    var bottom = DominantTaskbarColor(bottomLine, taskbarBounds.Left, Left, Right);
-                    if (!top.HasValue || !bottom.HasValue) return;
+                    // GDI screen capture uses physical pixels, while an unscaled WinForms window uses logical coordinates.
+                    // Sample inside the taskbar rather than its translucent border or the window behind it.
+                    topGraphics.CopyFromScreen(taskbarLeft, (int)Math.Round((taskbarBounds.Top + 8) * scaleY), 0, 0, new Size(taskbarWidth, 1));
+                    bottomGraphics.CopyFromScreen(taskbarLeft, (int)Math.Round((taskbarBounds.Bottom - 9) * scaleY), 0, 0, new Size(taskbarWidth, 1));
+                    var overlayLeft = (int)Math.Round(Left * scaleX);
+                    var overlayRight = (int)Math.Round(Right * scaleX);
+                    var hasAdjacentPixels = overlayLeft - taskbarLeft >= 9 && taskbarLeft + taskbarWidth - overlayRight >= 9;
+                    var leftTop = hasAdjacentPixels ? SampleAdjacentColor(topLine, overlayLeft - taskbarLeft - 6) : DominantTaskbarColor(topLine, taskbarLeft, overlayLeft, overlayRight);
+                    var rightTop = hasAdjacentPixels ? SampleAdjacentColor(topLine, overlayRight - taskbarLeft + 6) : leftTop;
+                    var leftBottom = hasAdjacentPixels ? SampleAdjacentColor(bottomLine, overlayLeft - taskbarLeft - 6) : DominantTaskbarColor(bottomLine, taskbarLeft, overlayLeft, overlayRight);
+                    var rightBottom = hasAdjacentPixels ? SampleAdjacentColor(bottomLine, overlayRight - taskbarLeft + 6) : leftBottom;
+                    if (!leftTop.HasValue || !rightTop.HasValue || !leftBottom.HasValue || !rightBottom.HasValue) return;
                     var background = new Bitmap(Width, Height);
                     for (int x = 0; x < Width; x++)
                     {
+                        var horizontal = (double)(x + 0.5) / Width;
                         for (int y = 0; y < Height; y++)
                         {
-                            var fraction = (double)(y + 1) / (Height + 1);
+                            var vertical = (double)(y + 1) / (Height + 1);
                             background.SetPixel(x, y, Color.FromArgb(
-                                (int)Math.Round(top.Value.R + (bottom.Value.R - top.Value.R) * fraction),
-                                (int)Math.Round(top.Value.G + (bottom.Value.G - top.Value.G) * fraction),
-                                (int)Math.Round(top.Value.B + (bottom.Value.B - top.Value.B) * fraction)));
+                                (int)Math.Round(Blend(Blend(leftTop.Value.R, rightTop.Value.R, horizontal), Blend(leftBottom.Value.R, rightBottom.Value.R, horizontal), vertical)),
+                                (int)Math.Round(Blend(Blend(leftTop.Value.G, rightTop.Value.G, horizontal), Blend(leftBottom.Value.G, rightBottom.Value.G, horizontal), vertical)),
+                                (int)Math.Round(Blend(Blend(leftTop.Value.B, rightTop.Value.B, horizontal), Blend(leftBottom.Value.B, rightBottom.Value.B, horizontal), vertical))));
                         }
                     }
                     var middle = background.GetPixel(Width / 2, Height / 2);
@@ -1074,6 +1139,44 @@ namespace UsageTray
             catch { }
         }
 
+        private static double Blend(double left, double right, double fraction)
+        {
+            return left + (right - left) * fraction;
+        }
+
+        private static Color? SampleAdjacentColor(Bitmap row, int center)
+        {
+            if (center - 2 < 0 || center + 2 >= row.Width) return null;
+            var red = 0;
+            var green = 0;
+            var blue = 0;
+            for (int x = center - 2; x <= center + 2; x++)
+            {
+                var pixel = row.GetPixel(x, 0);
+                red += pixel.R;
+                green += pixel.G;
+                blue += pixel.B;
+            }
+            return Color.FromArgb(red / 5, green / 5, blue / 5);
+        }
+
+        private static void GetScreenCaptureScale(out double scaleX, out double scaleY)
+        {
+            scaleX = 1;
+            scaleY = 1;
+            var dc = GetDC(IntPtr.Zero);
+            if (dc == IntPtr.Zero) return;
+            try
+            {
+                var bounds = Screen.PrimaryScreen.Bounds;
+                var physicalWidth = GetDeviceCaps(dc, 118);  // DESKTOPHORZRES
+                var physicalHeight = GetDeviceCaps(dc, 117); // DESKTOPVERTRES
+                if (bounds.Width > 0 && physicalWidth > 0) scaleX = (double)physicalWidth / bounds.Width;
+                if (bounds.Height > 0 && physicalHeight > 0) scaleY = (double)physicalHeight / bounds.Height;
+            }
+            finally { ReleaseDC(IntPtr.Zero, dc); }
+        }
+
         internal static Color? DominantTaskbarColor(Bitmap row, int screenLeft, int overlayLeft, int overlayRight)
         {
             var buckets = new Dictionary<int, int>();
@@ -1081,6 +1184,7 @@ namespace UsageTray
             {
                 var screenX = screenLeft + x;
                 if (screenX >= overlayLeft - 8 && screenX < overlayRight + 8) continue;
+                if (screenX < overlayLeft - 320 || screenX > overlayRight + 320) continue;
                 var pixel = row.GetPixel(x, 0);
                 var bucket = (pixel.R >> 4) << 8 | (pixel.G >> 4) << 4 | (pixel.B >> 4);
                 int count;
@@ -1097,6 +1201,7 @@ namespace UsageTray
             {
                 var screenX = screenLeft + x;
                 if (screenX >= overlayLeft - 8 && screenX < overlayRight + 8) continue;
+                if (screenX < overlayLeft - 320 || screenX > overlayRight + 320) continue;
                 var pixel = row.GetPixel(x, 0);
                 var bucket = (pixel.R >> 4) << 8 | (pixel.G >> 4) << 4 | (pixel.B >> 4);
                 if (bucket != dominant) continue;
@@ -1346,8 +1451,19 @@ namespace UsageTray
                             (x >= 25 && x < 37 || x >= 205 && x < 217 ? Color.Red : Color.FromArgb(220, 235, 210)));
                     sampledTaskbar = SummaryStrip.DominantTaskbarColor(row, 0, 60, 180);
                 }
+                var now = new DateTimeOffset(2026, 10, 13, 14, 0, 0, TimeSpan.FromHours(9));
+                var withReset = new Usage { Name = "Codex" };
+                withReset.Quotas.Add(new Quota { Name = "주간", Remaining = 99, Reset = now.AddDays(2).AddHours(3).AddMinutes(5) });
+                var multipleResets = new Usage { Name = "Claude Code" };
+                multipleResets.Quotas.Add(new Quota { Name = "5시간", Remaining = 73, Reset = now.AddHours(2).AddMinutes(14) });
+                multipleResets.Quotas.Add(new Quota { Name = "주간", Remaining = 61, Reset = now.AddDays(3) });
+                multipleResets.Quotas.Add(new Quota { Name = "Fable 주간", Remaining = 92, Reset = now.AddDays(3) });
                 bool ok = codex.Quotas.Count == 2 && codex.Headline == 30 && claude.Quotas.Count == 2 && claude.Headline == 58 && claudeFiveHourLow.Headline == 58 && scoped.Headline == 9 && status.Headline == 60 &&
                     sampledTaskbar.HasValue && sampledTaskbar.Value.ToArgb() == Color.FromArgb(220, 235, 210).ToArgb() &&
+                    SummaryStrip.FormatTaskbarQuotas(withReset, false, now) == "주간 99% · 초기화 2일3시간" &&
+                    SummaryStrip.FormatTaskbarQuotas(multipleResets, true, now) == "5h 73% / 주간 61% / Fable 92% · 초기화 2시간14분" &&
+                    SummaryStrip.FormatResetCountdown(now.AddMinutes(45), now) == "45분 후" &&
+                    SummaryStrip.FormatResetCountdown(now.AddHours(2).AddMinutes(14), now) == "2시간 14분 후" &&
                     SummaryStrip.FormatTaskbarQuotas(codex, false) == "5h 75% / 주간 30%" &&
                     SummaryStrip.FormatTaskbarQuotas(claude, true) == "5h 88% / 주간 58%" &&
                     SummaryStrip.FormatTaskbarQuotas(claudeWeeklyFable, true) == "주간 58% / Fable 95%";
