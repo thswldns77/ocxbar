@@ -282,20 +282,79 @@ namespace UsageTray
             try { return Directory.GetFiles(root, "codex.exe", SearchOption.AllDirectories).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault(); } catch { return null; }
         }
 
+        private static object ReadClaudeSession()
+        {
+            var root = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+            if (String.IsNullOrWhiteSpace(root)) root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+            try { return Json.Get(Json.Parse(File.ReadAllText(Path.Combine(root, ".credentials.json"), Encoding.UTF8)), "claudeAiOauth"); }
+            catch { return null; }
+        }
+
+        private static bool Expired(object session, string key)
+        {
+            var expiry = Json.Number(Json.Get(session, key));
+            return expiry.HasValue && expiry.Value > 0 && expiry.Value <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+
+        private static bool CanRenew(object session)
+        {
+            return !String.IsNullOrWhiteSpace(Json.Text(Json.Get(session, "refreshToken"))) &&
+                !Expired(session, "refreshTokenExpiresAt");
+        }
+
+        // Only Claude Code may rotate and persist its credentials. Send no user prompt.
+        private static void RenewClaudeSession(string previous)
+        {
+            var exe = FindClaude();
+            if (exe == null || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return;
+            Directory.CreateDirectory(DataDir);
+            var info = new ProcessStartInfo(exe, "-p --verbose --input-format stream-json --output-format stream-json --strict-mcp-config --setting-sources \"\" --tools \"\" --no-session-persistence")
+            {
+                WorkingDirectory = DataDir, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            info.EnvironmentVariables["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1";
+            info.EnvironmentVariables["DISABLE_AUTOUPDATER"] = "1";
+            using (var process = Process.Start(info))
+            {
+                try
+                {
+                    process.BeginOutputReadLine();
+                    process.BeginErrorReadLine();
+                    process.StandardInput.WriteLine("{\"type\":\"control_request\",\"request_id\":\"usage-tray\",\"request\":{\"subtype\":\"initialize\"}}");
+                    process.StandardInput.Flush();
+                    var timer = Stopwatch.StartNew();
+                    while (timer.ElapsedMilliseconds < 35000 && !process.WaitForExit(500))
+                    {
+                        var current = Json.Text(Json.Get(ReadClaudeSession(), "accessToken"));
+                        if (!String.IsNullOrEmpty(current) && current != previous) break;
+                    }
+                }
+                finally
+                {
+                    try { process.StandardInput.Close(); } catch { }
+                    if (!process.WaitForExit(5000)) process.Kill();
+                }
+            }
+        }
+
         public static Usage FetchClaude()
         {
             var token = Environment.GetEnvironmentVariable("CLAUDE_CODE_OAUTH_TOKEN");
-            if (String.IsNullOrWhiteSpace(token))
+            var external = !String.IsNullOrWhiteSpace(token);
+            var session = external ? null : ReadClaudeSession();
+            if (!external) token = Json.Text(Json.Get(session, "accessToken"));
+            if (!external && Expired(session, "expiresAt") && CanRenew(session))
             {
-                var configRoot = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
-                if (String.IsNullOrWhiteSpace(configRoot)) configRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
-                try
-                {
-                    var credentials = Json.Parse(File.ReadAllText(Path.Combine(configRoot, ".credentials.json"), Encoding.UTF8));
-                    token = Json.Text(Json.Get(Json.Get(credentials, "claudeAiOauth"), "accessToken"));
-                }
-                catch { }
+                try { RenewClaudeSession(token); } catch { }
+                session = ReadClaudeSession() ?? session;
+                token = Json.Text(Json.Get(session, "accessToken"));
             }
+            return RequestClaudeUsage(token, external, true);
+        }
+
+        private static Usage RequestClaudeUsage(string token, bool external, bool retry)
+        {
             if (!String.IsNullOrWhiteSpace(token))
             {
                 try
@@ -318,7 +377,17 @@ namespace UsageTray
                 {
                     var http = e.Response as HttpWebResponse;
                     if (http != null && http.StatusCode == HttpStatusCode.Unauthorized)
-                        return Failure("Claude Code", "Claude Code 로그인 토큰이 만료되었습니다. Claude Code에서 다시 로그인하세요.");
+                    {
+                        http.Dispose();
+                        if (external) return Failure("Claude Code", "CLAUDE_CODE_OAUTH_TOKEN 설정을 확인하세요.");
+                        var session = ReadClaudeSession();
+                        var latest = Json.Text(Json.Get(session, "accessToken"));
+                        if (retry && !String.IsNullOrWhiteSpace(latest) && latest != token)
+                            return RequestClaudeUsage(latest, false, false);
+                        if (Expired(session, "expiresAt") && CanRenew(session))
+                            return CacheOrFailure("자동 갱신을 다시 시도합니다. 계속 실패하면 Claude Code에서 로그인 상태를 확인하세요.");
+                        return Failure("Claude Code", "Claude Code에 다시 로그인하세요.");
+                    }
                     if (http != null && http.StatusCode == (HttpStatusCode)429)
                         return CacheOrFailure("Claude 사용량 조회가 잠시 제한되었습니다.");
                 }

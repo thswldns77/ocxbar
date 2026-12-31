@@ -37,6 +37,8 @@ Claude 로그인 때 다른 Chrome 프로필이 열리면 그 창에서는 인�
 
 Claude Code CLI의 사용량 조회 인증이 없으면 Claude 아이콘은 `?`로 보입니다. Claude 데스크톱 앱에 로그인되어 있어도 이 상태가 될 수 있습니다. 카드의 **로그인**을 누른 뒤 **지금 새로고침**을 누르세요.
 
+Claude Code의 접근 토큰이 만료되고 갱신 정보가 유효하면 앱은 설치된 `claude.exe`를 백그라운드에서 초기화합니다. 대화 요청을 보내지 않으며 Claude Code가 갱신한 인증 정보를 다시 읽습니다. 갱신이 실패하면 다음 조회에서 재시도합니다. CLI 버전에 따라 자동 갱신이 되지 않을 수 있습니다. 갱신 정보가 만료되거나 취소되면 다시 로그인해야 합니다. 직접 지정한 `CLAUDE_CODE_OAUTH_TOKEN`은 자동 갱신 대상에서 제외됩니다.
+
 ### Claude 상태줄 연동 (선택)
 
 Claude OAuth 사용량 조회가 막히는 경우, Claude Code의 `%USERPROFILE%\.claude\settings.json`에 아래 `statusLine`을 설정할 수 있습니다. `C:\path\to\bar`를 이 폴더의 실제 경로로 바꾸고 JSON 백슬래시를 두 번 써 주세요. 이미 `statusLine`을 쓰고 있다면 기존 설정을 덮어쓰지 말고 기존 명령에서 `UsageTrayCli.exe --claude-status`로 같은 입력을 전달해야 합니다.
